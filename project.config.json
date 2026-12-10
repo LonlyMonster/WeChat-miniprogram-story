@@ -8,7 +8,7 @@
     "useCompilerPlugins": [
       "typescript"
     ],
-    "urlCheck": false,
+    "urlCheck": true,
     "postcss": false,
     "compileWorklet": false,
     "minified": true,

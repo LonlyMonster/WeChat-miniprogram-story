@@ -44,6 +44,11 @@ Page({
       if (revision === this.revision) this.setData({ ['visibleBooks[' + index + '].coverPath']: book.coverPath })
     }))
   },
+  titleCorrected(event:any){
+    const {id,text,units}=event.detail
+    const book=this.books.find(b=>b.id===id && b.title===text)
+    if(book){book.titleUnits=units;this.showPage(this.data.page)}
+  },
   prev() { this.showPage(this.data.page - 1) },
   next() { this.showPage(this.data.page + 1) },
   jump(event: any) { this.showPage(Number(event.detail.value) + 1) },

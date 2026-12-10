@@ -1,7 +1,9 @@
 import {modelSettings,models} from './admin/server.mjs'
 import http from 'node:http'
 import {transcribePCM} from './speech.mjs'
-import {generation,mediaType,frameDescriptions} from './generation.mjs'
+import {generation,mediaType,frameDescriptions,unlock} from './generation.mjs'
+import {annotate,ambiguous,validReadings} from './pronunciation.mjs'
+import {chooseReadings} from './scene.mjs'
 import {DatabaseSync} from 'node:sqlite'
 import {randomBytes, randomUUID, timingSafeEqual} from 'node:crypto'
 import {isIP} from 'node:net'
@@ -55,6 +57,23 @@ export function createApp(filename='stories.sqlite', clock=Date.now,readCredenti
   const settings=modelSettings(db)
   db.exec('CREATE TABLE IF NOT EXISTS reset_audit(at INTEGER,operator INTEGER,target INTEGER)')
   const jobs=generation(db,clock,readCredential)
+  function requireIdle(id){
+    const active=query(`SELECT 1 FROM image_jobs j JOIN cells c ON c.id=j.cell WHERE c.story=?
+      AND c.art IS NULL AND j.is_candidate=0 AND j.status IN ('queued','sending','poll') LIMIT 1`).get(id)
+    if(active)fail(409,'上一格图片还未生成完成，请等待')
+  }
+  if(!query("SELECT name FROM pragma_table_info('stories') WHERE name='readings'").get())
+    db.exec('ALTER TABLE stories ADD COLUMN readings TEXT')
+  async function readingsFor(text){
+    const choices=ambiguous(text)
+    if(!choices.length)return null
+    const cipher=query('SELECT credential FROM model_settings WHERE id=1').get()?.credential
+    if(!cipher)return null
+    try{
+      const key=await (readCredential||unlock)(cipher)
+      return validReadings(text,await chooseReadings(key,text,choices))
+    }catch{return null} // Dictionary readings remain available if AI is offline.
+  }
   const trustedProxy=process.env.STORY_TRUSTED_PROXY
   const limits=new Map()
   const thumbnail=coverThumbnails()
@@ -214,11 +233,11 @@ export function createApp(filename='stories.sqlite', clock=Date.now,readCredenti
         return json({text:await transcribePCM(data.audio,data.format)})
       }
       if(!write && action==='shelf'){
-        const books=query(`SELECT s.id,s.title,s.saved,count(c.id) AS count,
+        const books=query(`SELECT s.id,s.title,s.saved,s.readings,count(c.id) AS count,
           (SELECT CASE WHEN art IS NULL THEN NULL ELSE id END FROM cells WHERE story=s.id ORDER BY id LIMIT 1) AS cover
           FROM stories s JOIN cells c ON c.story=s.id WHERE uid=? AND state='saved' GROUP BY s.id ORDER BY saved DESC`).all(uid)
         const draft=query("SELECT id,state FROM stories WHERE uid=? AND state!='saved' AND EXISTS (SELECT 1 FROM cells WHERE story=stories.id)").get(uid)??null
-        return json({books,draft,username:session.name,csrf:session.csrf})
+        return json({books:books.map(({readings,...book})=>mini?{...book,titleUnits:annotate(book.title,readings)}:book),draft,username:session.name,csrf:session.csrf})
       }
       if(write && action==='logout'){
         query('DELETE FROM sessions WHERE token=?').run(token)
@@ -254,36 +273,77 @@ export function createApp(filename='stories.sqlite', clock=Date.now,readCredenti
         const cell=action.startsWith('media/')?query('SELECT art FROM cells JOIN stories ON stories.id=cells.story WHERE cells.id=? AND uid=?').get(action.slice(6),uid):
           query('SELECT v.art FROM candidates v JOIN cells c ON c.id=v.cell JOIN stories s ON s.id=c.story WHERE v.job=? AND s.uid=? AND v.base=c.version').get(action.split('/')[1],uid)
         if(!cell?.art) fail(404,'图片不存在')
+        if(mini && req.url.endsWith('?preview=1') && mediaType(cell.art) && cell.art.length>65536){
+          try{
+            const bytes=await thumbnail(cell.art)
+            res.setHeader('Content-Type','image/webp')
+            return res.end(bytes)
+          }catch{} // Retain the original image when thumbnail generation is unavailable.
+        }
         res.setHeader('Content-Type',mediaType(cell.art)||'image/svg+xml')
         return res.end(Buffer.from(cell.art))
       }
       const id=write?body.id:action.slice(6)
+      const waitCell=mini&&!write&&action.startsWith('story/')?Number(req.url.match(/\?wait=(\d+)$/)?.[1]):0
+      const waitCandidate=mini&&write&&action==='candidate-status'&&body.wait===true
+      if(waitCell||waitCandidate){
+        const pending=query(`SELECT j.id FROM image_jobs j JOIN cells c ON c.id=j.cell JOIN stories s ON s.id=c.story
+          WHERE s.uid=? AND s.id=? AND c.id=? AND j.status IN ('queued','sending','poll')
+          AND j.is_candidate=? AND (?=0 OR j.id=?) ORDER BY j.id DESC LIMIT 1`)
+          .get(uid,id,waitCell||body.cell,Number(waitCandidate),Number(waitCandidate),waitCandidate?body.job:0)
+        if(pending){
+          await jobs.wait(pending.id,res)
+          if(res.destroyed)return
+          if(!query('SELECT 1 FROM sessions WHERE token=? AND uid=?').get(token,uid))fail(401,'请先登录')
+        }
+      }
       const story=query('SELECT * FROM stories WHERE id=? AND uid=?').get(typeof id==='string'?id:'',uid)
       if(!story) fail(404,'故事不存在')
       if(!write && action.startsWith('story/')){
-        const cells=query(`SELECT c.id,c.version,c.text,c.art IS NOT NULL AS ready,
+        const cells=query(`SELECT c.id,c.version,c.text,c.readings,c.art IS NOT NULL AS ready,
           CASE WHEN j.status IN ('failed','unknown','withheld') THEN j.error END AS error,
           CASE WHEN j.status IN ('failed','withheld') THEN j.id END AS retryJob
           FROM cells c LEFT JOIN image_jobs j ON j.id=(SELECT max(id) FROM image_jobs WHERE cell=c.id AND is_candidate=0)
           WHERE c.story=? ORDER BY c.id`).all(id)
-        for(const cell of cells)cell.error=displayJobError(cell.error)
-        return json({id,state:story.state,title:story.title,cells})
+        for(const cell of cells){
+          cell.error=displayJobError(cell.error)
+          if(mini && cell.ready)cell.units=annotate(cell.text,cell.readings)
+          delete cell.readings
+        }
+        return json({id,state:story.state,title:story.title,cells,...(mini?{titleUnits:annotate(story.title,story.readings)}:{})})
+      }
+      if(write && mini && action==='pronunciation'){
+        const isTitle=body.cell===0
+        const target=isTitle?{text:story.title,readings:story.readings}:
+          query('SELECT text,readings FROM cells WHERE story=? AND id=? AND version=? AND art IS NOT NULL').get(id,body.cell,body.version)
+        if(!target || target.text!==body.text || !(story.state==='saved'||(!isTitle&&story.state==='draft')))
+          fail(409,'文字已更新，请重新打开故事')
+        const units=annotate(target.text,target.readings)
+        if(!Number.isInteger(body.index)||!units[body.index]?.options?.includes(body.py))fail(400,'请选择有效读音')
+        const readings=JSON.stringify({...JSON.parse(target.readings||'{}'),[body.index]:body.py})
+        if(isTitle)query('UPDATE stories SET readings=? WHERE id=? AND uid=?').run(readings,id,uid)
+        else query('UPDATE cells SET readings=? WHERE story=? AND id=?').run(readings,id,body.cell)
+        units[body.index].py=body.py
+        return json({units})
       }
       if(write && mini && action==='caption'){
-        if(story.state!=='saved') fail(409,'请先保存故事')
+        const prior=query('SELECT text,art IS NOT NULL AS ready FROM cells WHERE id=? AND story=? AND version=?').get(body.cell,id,body.version)
+        if(!prior || !(story.state==='saved'||(story.state==='draft'&&prior.ready)))fail(409,'请刷新后选择已完成的故事格')
         const text=required(body.text,'请填写本格文字',Infinity)
         if(Array.from(text).length>100) fail(400,'本格文字最多 100 字')
+        const readings=text!==prior.text?await readingsFor(text):null
         db.exec('BEGIN IMMEDIATE')
         let updated
         try{
           const description=frameDescriptions(query,body.cell,body.cell)[0]?.画面描述
-          updated=query('UPDATE cells SET text=?,scene_description=?,version=version+1 WHERE id=? AND story=? AND version=? RETURNING version')
-            .get(text,description??null,body.cell,id,body.version)
+          updated=query(`UPDATE cells SET readings=CASE WHEN text=? THEN readings ELSE ? END,text=?,scene_description=?,version=version+1
+            WHERE id=? AND story=? AND version=? AND EXISTS(SELECT 1 FROM stories WHERE id=? AND state IN ('draft','saved')) RETURNING version,readings`)
+            .get(text,readings,text,description??null,body.cell,id,body.version,id)
           if(!updated) fail(409,'本格已更新，请重新打开故事')
           invalidateCandidates(body.cell)
           db.exec('COMMIT')
         }catch(e){db.exec('ROLLBACK');throw e}
-        return json(updated)
+        return json({version:updated.version,units:annotate(text,updated.readings)})
       }
       if(write && mini && action==='delete'){
         if(story.state!=='saved') fail(409,'只能删除已保存的故事')
@@ -297,7 +357,7 @@ export function createApp(filename='stories.sqlite', clock=Date.now,readCredenti
       }
       if(write && ['candidate','candidate-status','retry-candidate-review','adopt','discard'].includes(action)){
         const cell=query("SELECT * FROM cells WHERE story=? AND id=?").get(id,body.cell)
-        if(story.state!=='saved'||!cell?.art)fail(409,'请刷新后选择已完成的故事格')
+        if(!(story.state==='saved'||(mini&&story.state==='draft'))||!cell?.art)fail(409,'请刷新后选择已完成的故事格')
         db.exec('BEGIN IMMEDIATE')
         try{
           let result={}
@@ -308,7 +368,7 @@ export function createApp(filename='stories.sqlite', clock=Date.now,readCredenti
             const key=required(body.requestId,'缺少提交编号',96)
             let job=query('SELECT job FROM candidates WHERE cell=? AND request=?').get(cell.id,key)?.job
             if(!job){
-              job=jobs.reserve(cell.id,uid)
+              job=jobs.reserve(cell.id,uid,mini)
               if(!job)fail(409,'请先配置绘图服务')
               query('UPDATE image_jobs SET is_candidate=1 WHERE id=?').run(job)
               query('INSERT INTO candidates(job,cell,base,request,text) VALUES(?,?,?,?,?)').run(job,cell.id,cell.version,key,text)
@@ -317,7 +377,10 @@ export function createApp(filename='stories.sqlite', clock=Date.now,readCredenti
           }else{
             const v=query('SELECT v.*,j.status,j.error FROM candidates v JOIN image_jobs j ON j.id=v.job WHERE v.cell=? AND v.job=?').get(cell.id,body.job)
             if(!v || v.base!==cell.version)fail(409,'版本已更新，请返回阅读页刷新')
-            if(action==='candidate-status')result={status:v.status,error:displayJobError(v.error),text:v.text}
+            if(action==='candidate-status'){
+              result={status:v.status,error:displayJobError(v.error),text:v.text}
+              if(mini && v.status==='done')result.units=annotate(v.text,v.text===cell.text?cell.readings:query('SELECT readings FROM scene_requests WHERE job=?').get(v.job)?.readings)
+            }
             else if(action==='retry-candidate-review'){
               if(v.status==='withheld' && v.error==='适龄审核暂不可用')
                 query("UPDATE image_jobs SET status='poll',error=NULL,review_started=?,next=? WHERE id=?").run(now,now,v.job)
@@ -325,7 +388,9 @@ export function createApp(filename='stories.sqlite', clock=Date.now,readCredenti
             }
             else if(action==='adopt'){
               if(v.status!=='done'||!v.art)fail(409,'新版尚未生成')
-              query('UPDATE cells SET text=?,art=?,scene_description=(SELECT scene_description FROM scene_requests WHERE job=?),version=version+1 WHERE id=?').run(v.text,v.art,v.job,cell.id)
+              query(`UPDATE cells SET readings=CASE WHEN text=? THEN readings ELSE (SELECT readings FROM scene_requests WHERE job=?) END,
+                text=?,art=?,art_job=?,scene_description=(SELECT scene_description FROM scene_requests WHERE job=?),version=version+1 WHERE id=?`).run(v.text,v.job,v.text,v.art,v.job,v.job,cell.id)
+              query('UPDATE cells SET style_description=(SELECT style_description FROM scene_requests WHERE job=?) WHERE id=?').run(v.job,cell.id)
               invalidateCandidates(cell.id)
             }else{
               query("UPDATE image_jobs SET status='failed' WHERE id=? AND status='queued'").run(v.job)
@@ -333,6 +398,7 @@ export function createApp(filename='stories.sqlite', clock=Date.now,readCredenti
             }
           }
           db.exec('COMMIT')
+          if(action==='candidate'||action==='retry-candidate-review')jobs.wake()
           return json(result)
         }catch(e){db.exec('ROLLBACK');throw e}
       }
@@ -345,13 +411,15 @@ export function createApp(filename='stories.sqlite', clock=Date.now,readCredenti
           const job=query(`SELECT j.*,c.text FROM cells c JOIN image_jobs j ON j.cell=c.id
             WHERE c.story=? AND c.id=? AND c.art IS NULL ORDER BY j.id DESC LIMIT 1`).get(id,body.cell)
           if(!job || job.id!==body.retryJob || !['failed','withheld'].includes(job.status))fail(409,'本格状态已更新，请刷新')
+          requireIdle(id)
           if(job.status==='withheld' && job.error==='适龄审核暂不可用' && text===job.text){
             query("UPDATE image_jobs SET status='poll',error=NULL,review_started=?,next=? WHERE id=?").run(now,now,job.id)
           }else{
-            if(!jobs.reserve(job.cell,uid))fail(409,'请先配置绘图服务')
+            if(!jobs.reserve(job.cell,uid,mini))fail(409,'请先配置绘图服务')
             query('UPDATE cells SET text=? WHERE id=?').run(text,job.cell)
           }
           db.exec('COMMIT')
+          jobs.wake()
         }catch(e){db.exec('ROLLBACK');throw e}
         return json({})
       }
@@ -363,13 +431,16 @@ export function createApp(filename='stories.sqlite', clock=Date.now,readCredenti
         if(story.state!=='draft') fail(409,'故事已结束')
         db.exec('BEGIN IMMEDIATE')
         try {
+          requireIdle(id)
           const count=query('SELECT count(*) AS n FROM cells WHERE story=?').get(id).n
           const inserted=query('INSERT INTO cells(story,request,text,due) VALUES(?,?,?,?)').run(id,key,text,now+(count%4===0?5000:850))
-          jobs.reserve(inserted.lastInsertRowid,uid)
+          jobs.reserve(inserted.lastInsertRowid,uid,mini)
           query('UPDATE stories SET started=coalesce(started,?) WHERE id=?').run(now,id)
           db.exec('COMMIT')
+          jobs.wake()
         } catch(e){db.exec('ROLLBACK');throw e}
       }else if(write && action==='finish'){
+        requireIdle(id)
         if(!story.started || story.state==='saved') fail(409,'请先完成至少一格')
         const ended=query(`UPDATE stories SET state='ended' WHERE id=? AND state IN ('draft','ended')
           AND NOT EXISTS (SELECT 1 FROM cells c WHERE c.story=stories.id AND c.art IS NULL
@@ -382,13 +453,15 @@ export function createApp(filename='stories.sqlite', clock=Date.now,readCredenti
       }else if(write && (action==='save' || action==='rename')){
         const title=required(body.title,'请填写故事名称',Infinity)
         if(Array.from(title).length>10) fail(400,'故事名称最多 10 字')
-        if(action==='rename'){
-          if(story.state!=='saved') fail(409,'请先保存故事')
-          query("UPDATE stories SET title=? WHERE id=? AND state='saved'").run(title,id)
-          return json({})
-        }
-        if(story.state==='draft') fail(409,'请先结束故事')
-        query("UPDATE stories SET state='saved',title=?,saved=? WHERE id=? AND state='ended'").run(title,now,id)
+        if(action==='rename' && story.state!=='saved')fail(409,'请先保存故事')
+        if(action==='save' && story.state==='draft')fail(409,'请先结束故事')
+        if(action==='save' && story.state==='saved')return json({})
+        const readings=mini && title!==story.title?await readingsFor(title):null
+        const saved=query(`UPDATE stories SET state='saved',readings=CASE WHEN title=? THEN readings ELSE ? END,
+          title=?,saved=coalesce(saved,?) WHERE id=? AND uid=? AND state=? AND title=? RETURNING readings`)
+          .get(title,readings,title,now,id,uid,story.state,story.title)
+        if(!saved)fail(409,'故事已更新，请刷新')
+        return json(mini?{titleUnits:annotate(title,saved.readings)}:{})
       }else fail(404,'页面不存在')
       json({})
     }catch(error){

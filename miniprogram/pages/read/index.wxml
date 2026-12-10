@@ -6,7 +6,7 @@
     <swiper-item wx:for="{{cells}}" wx:key="id"><view class="viewer-cell">
       <image wx:if="{{item.path}}" class="viewer-picture" src="{{item.path}}" mode="aspectFit"/>
       <view wx:else class="muted">{{item.error||'图片待加载'}}</view>
-      <scroll-view scroll-y class="viewer-text">{{item.text}}</scroll-view>
+      <scroll-view scroll-y class="viewer-text"><phonetic units="{{item.units}}" text="{{item.text}}" story="{{id}}" cell="{{item.id}}" version="{{item.version}}" bind:corrected="corrected"/></scroll-view>
       <view class="sub">{{index+1}} / {{cells.length}}</view>
     </view></swiper-item>
   </swiper>
@@ -15,13 +15,16 @@
     <view class="book-name">
       <input wx:if="{{editingTitle}}" focus="{{editingTitle}}" maxlength="10" value="{{title}}" bindblur="saveTitle" aria-label="修改故事标题"/>
       <text wx:elif="{{editing && !savingTitle}}" bindtap="editTitle" aria-role="button" aria-label="修改书名《{{title}}》">{{title}}</text>
-      <text wx:else>{{title}}</text>
+      <phonetic wx:else variant="title" units="{{titleUnits}}" text="{{title}}" story="{{id}}" bind:corrected="corrected"/>
     </view>
     <view class="book-actions">
-      <button bindtap="toggleEditing" disabled="{{removing || !title}}" aria-label="{{editing ? '完成编辑' : '编辑故事'}}">
+      <button bindtap="toggleEditing" disabled="{{exporting || removing || !title}}" aria-label="{{editing ? '完成编辑' : '编辑故事'}}">
         <image class="icon" src="{{editing ? '/watercolor/check.png' : '/watercolor/edit.png'}}" mode="aspectFit"/>
       </button>
-      <button bindtap="remove" disabled="{{removing || savingTitle || !title}}" aria-label="删除故事">
+      <button bindtap="download" disabled="{{exporting || removing || savingTitle || editingTitle || editingCaption || !title}}" aria-label="下载故事图片到相册">
+        <image class="icon" src="/watercolor/download.svg" mode="aspectFit"/>
+      </button>
+      <button bindtap="remove" disabled="{{exporting || removing || savingTitle || !title}}" aria-label="删除故事">
         <image class="icon" src="/watercolor/delete.png" mode="aspectFit"/>
       </button>
     </view>
@@ -35,8 +38,9 @@
       <text class="cell-number">第 {{index+1}} 格</text>
       <textarea wx:if="{{editing && editingCaption===item.id}}" focus="{{true}}" auto-height maxlength="-1" value="{{item.text}}" data-index="{{index}}" bindblur="saveCaption" aria-label="修改本格文字，最多100字"/>
       <view wx:elif="{{editing}}" class="caption-edit" data-index="{{index}}" bindtap="editCaption" aria-role="button" aria-label="修改第{{index+1}}格文字">{{item.text}}</view>
-      <view wx:else>{{item.text}}</view>
+      <view wx:else><phonetic units="{{item.units}}" text="{{item.text}}" story="{{id}}" cell="{{item.id}}" version="{{item.version}}" bind:corrected="corrected"/></view>
     </view>
   </view>
 </view></view>
 <story-dialog id="confirmation"/>
+<canvas type="2d" id="printCanvas" class="print-canvas"/>

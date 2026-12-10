@@ -1,5 +1,5 @@
 <image class="wall" mode="scaleToFill" src="/watercolor/writing.jpg"/>
-<view class="page">
+<view class="page" hidden="{{viewing}}">
   <view wx:if="{{state==='draft'}}">
     <view class="panel"><view class="title forest-title">讲第 {{cells.length+1}} 格</view>
     <view class="voice-card">
@@ -8,11 +8,15 @@
       <button wx:else class="voice-action" disabled="{{busy || voice}}" bindtap="record"><image wx:if="{{!voice}}" class="icon" mode="aspectFit" src="{{spoken?'/watercolor/retell.png':'/watercolor/mic.png'}}"/>{{voice==='processing'?'转写中…':voice==='starting'?'准备录音…':voice==='stopping'?'结束录音中…':spoken?'重新讲':'开始讲'}}</button>
       <view wx:if="{{voiceError}}" class="error">{{voiceError}}</view>
       <label>本格文字（最多 100 字）<textarea value="{{text}}" bindinput="editText" maxlength="{{spoken ? -1 : 100}}" placeholder="也可以直接输入这一格的故事" disabled="{{busy || voice}}"/></label>
-      <button class="primary voice-action" bindtap="submit" data-action="cell" disabled="{{busy || voice || !text}}">生成这格</button>
+      <button class="primary voice-action" bindtap="submit" data-action="cell" disabled="{{busy || voice || generating || !text}}">{{generating?'上一格图片生成中…':'生成这格'}}</button>
     </view></view>
-    <view wx:for="{{cells}}" wx:key="id" class="card pad">
-      <view class="cell-heading">第 {{index+1}} 格</view>
-      <image wx:if="{{item.path}}" class="panel-image" src="{{item.path}}" mode="widthFix"/>
+    <view wx:for="{{cells}}" wx:key="id" id="frame-{{item.id}}" class="card pad">
+      <view class="cell-heading">第 {{index+1}} 格
+        <button wx:if="{{item.ready}}" class="cell-toggle" bindtap="toggleCell" data-cell="{{item.id}}" disabled="{{busy || voice || editJob}}" aria-label="{{editingCell===item.id?'完成编辑':'编辑'}}第{{index+1}}格">
+          <image class="icon" src="/watercolor/{{editingCell===item.id?'check':'edit'}}.png" mode="aspectFit"/>
+        </button>
+      </view>
+      <image wx:if="{{item.path}}" class="panel-image" webp="{{true}}" bindload="imageLoaded" binderror="imageFailed" bindtap="openImage" data-cell="{{item.id}}" src="{{item.path}}" mode="widthFix"/>
       <view wx:elif="{{item.error}}" class="cell-warning"><image class="icon" src="/watercolor/warning.png" mode="aspectFit"/> {{item.error}}</view>
       <view wx:else class="muted">图片生成中…</view>
       <block wx:if="{{editJob && editJob===item.retryJob}}">
@@ -23,7 +27,11 @@
         </view>
       </block>
       <block wx:else>
-        <text>{{item.text}}</text>
+        <textarea wx:if="{{editingCaption===item.id}}" focus="{{true}}" auto-height maxlength="-1" value="{{item.text}}" bindblur="saveCaption"/>
+        <view wx:elif="{{item.ready}}" class="{{editingCell===item.id?'caption-edit':''}}" bindtap="editCaption" data-cell="{{item.id}}">
+          <phonetic story="{{id}}" cell="{{item.id}}" version="{{item.version}}" units="{{item.units}}" text="{{item.text}}" bind:corrected="corrected"/>
+        </view>
+        <text wx:else>{{item.text}}</text>
         <button wx:if="{{item.retryJob}}" class="voice-action open-retry" bindtap="openRetry" data-index="{{index}}" disabled="{{busy || voice || editJob}}">修改或重试</button>
       </block>
     </view>
@@ -39,5 +47,15 @@
     </form>
   </view>
   <button wx:if="{{!state && loadFailed}}" bindtap="refresh">重新加载故事</button>
+</view>
+<view wx:if="{{viewing}}" class="viewer">
+  <button class="viewer-close" bindtap="closeViewer" aria-label="关闭单格查看"><image class="icon" src="/watercolor/close.png" mode="aspectFit"/></button>
+  <swiper class="viewer-pages" current="{{current}}" bindchange="slide">
+    <swiper-item wx:for="{{previews}}" wx:key="id"><view class="viewer-cell">
+      <image class="viewer-picture" src="{{item.path}}" mode="aspectFit"/>
+      <scroll-view scroll-y class="viewer-text"><phonetic story="{{id}}" cell="{{item.id}}" version="{{item.version}}" units="{{item.units}}" text="{{item.text}}" bind:corrected="corrected"/></scroll-view>
+      <view class="sub">{{index+1}} / {{previews.length}}</view>
+    </view></swiper-item>
+  </swiper>
 </view>
 <story-dialog wx:if="{{confirmingFinish}}" id="confirmation"/>

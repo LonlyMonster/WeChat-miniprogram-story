@@ -6,7 +6,7 @@
         <image class="binding" src="/watercolor/shelf-book.png" mode="aspectFit"/>
         <view class="book-cover" data-id="{{item.id}}" bindtap="open" aria-role="button" aria-label="阅读{{item.title}}">
           <image wx:if="{{item.coverPath}}" class="cover-art" src="{{item.coverPath}}" mode="aspectFit"/>
-          <view class="details">{{item.label}}</view>
+          <view class="details"><phonetic text="{{item.label}}" units="{{item.titleUnits}}" story="{{item.id}}" variant="cover" bind:corrected="titleCorrected"/></view>
         </view>
       </view>
     </view>
