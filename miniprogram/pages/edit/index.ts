@@ -3,7 +3,7 @@ import {voiceControls} from '../../voice'
 
 Page({
   ...voiceControls,
-  data:{number:0,stage:'loading',original:'',originalPath:'',text:'',newPath:'',error:'',
+  data:{number:0,stage:'loading',original:'',originalPath:'',originalUnits:[],newUnits:[],text:'',newPath:'',error:'',
     busy:false,voice:'',voiceError:'',spoken:false,unknown:false,reviewText:''},
   id:'',cell:0,version:0,job:0,key:'',submitted:'',active:false,voiceRevision:0,timer:0,
   onLoad(options:any){this.id=options.id;this.cell=Number(options.cell)},
@@ -26,7 +26,7 @@ Page({
       this.job=saved?.job||0
       this.key=saved?.key||''
       this.submitted=saved?.text||''
-      this.setData({originalPath,original:cell.text,number:index+1,text:this.submitted||cell.text,stage:this.job?'waiting':'edit',error:''})
+      this.setData({originalPath,original:cell.text,originalUnits:cell.units||[],number:index+1,text:this.submitted||cell.text,stage:this.job?'waiting':'edit',error:''})
       if(this.job)this.poll()
     }catch(e){if(this.active)notify(e)}
   },
@@ -61,16 +61,16 @@ Page({
     clearTimeout(this.timer)
     const job=this.job
     try{
-      const v=await request('candidate-status',{id:this.id,cell:this.cell,job})
+      const v=await request('candidate-status',{id:this.id,cell:this.cell,job,wait:true})
       if(!this.active||this.job!==job)return
       if(v.status==='done'){
-        const path=await media(job,true)
+        const path=await media(job,true,true)||await media(job,true)
         if(!this.active||this.job!==job)return
         if(!path)throw Error('新版图片加载失败')
-        this.setData({stage:'compare',newPath:path,text:v.text,error:''})
+        this.setData({stage:'compare',newPath:path,newUnits:v.units||[],text:v.text,error:''})
       }else if(['unknown','withheld','failed'].includes(v.status)){
         this.setData({stage:'edit',text:v.text,error:v.error||'生成失败',unknown:v.status==='unknown',reviewText:v.status==='withheld'&&v.error==='适龄审核暂不可用'?v.text:''})
-      }else this.timer=setTimeout(()=>this.poll(),1800)
+      }else this.timer=setTimeout(()=>this.poll(),200)
     }catch(e){if(this.active)this.setData({error:(e as Error).message})}
   },
   async decide(e:any){

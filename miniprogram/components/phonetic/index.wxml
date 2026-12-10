@@ -1,0 +1,9 @@
+<view wx:if="{{groups.length}}" class="line {{variant}}" aria-label="{{text}}">
+  <view wx:for="{{groups}}" wx:key="start" wx:for-item="group" class="{{group.breakLine?'break':'group'}}">
+    <view wx:if="{{!group.breakLine}}" wx:for="{{group.items}}" wx:key="offset" class="unit" data-index="{{item.offset}}" bindlongpress="correct">
+      <text wx:if="{{item.py}}" class="sound">{{item.py}}</text>
+      <text>{{item.char}}</text>
+    </view>
+  </view>
+</view>
+<text wx:else>{{text}}</text>

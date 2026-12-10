@@ -1,0 +1,9 @@
+.line{display:flex;align-items:flex-end;flex-wrap:wrap;line-height:1.28;font-size:34rpx;white-space:pre}
+.group{display:flex;align-items:flex-end}
+.break{width:100%;height:0}
+.unit{display:flex;flex-direction:column;align-items:center;min-width:.55em;padding:.16em .075em}
+.sound{font:normal .57em/1.25 sans-serif;color:#72664c}
+.title{font-size:42rpx;font-family:serif;font-weight:bold}
+.cover{font: bold 22rpx/1.12 serif;justify-content:center}
+.cover .unit{padding:0 .04em}
+.cover .sound{font-size:15rpx}

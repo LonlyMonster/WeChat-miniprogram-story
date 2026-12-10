@@ -1,1 +1,2 @@
 button.link{margin:14rpx auto 0}
+.registration-hint{margin:-8rpx 0 18rpx;color:#786b55;font-size:23rpx}

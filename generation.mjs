@@ -1,3 +1,4 @@
+import {illustrationPrompt,localIllustration} from './illustration.mjs'
 import {spawn} from 'node:child_process'
 import {imageModels} from './image-models.mjs'
 import {openCredential} from './credentials.mjs'
@@ -66,6 +67,15 @@ export function frameDescriptions(q,cell,first){
       : frame.legacy_prompt?.match(/(?:^|\n|。)本格画面：([\s\S]*?)(?:\n连续性校对：|\n本格原文：|$)/)?.[1]) || null}))
 }
 async function prepareIllustration(q,key,job){
+  if(job.fast){
+    const history=frameDescriptions(q,job.cell,0)
+    const current=history.pop()
+    const {style}=q('SELECT style_description AS style FROM cells WHERE story=(SELECT story FROM cells WHERE id=?) ORDER BY id LIMIT 1').get(job.cell)
+    const original=job.is_candidate?current:null
+    const draft=localIllustration({text:job.text,history,original,style})
+    const scene=await sceneFor(key,job.text,history,original,{single:true,draft})
+    return {prompt:illustrationPrompt({...scene,text:job.text,style}),readings:scene.readings??null}
+  }
   const first=q('SELECT id,text,art,scene_description,style_description FROM cells WHERE story=(SELECT story FROM cells WHERE id=?) ORDER BY id LIMIT 1').get(job.cell)
   if(first.art && !first.scene_description){
     let appearance
@@ -76,26 +86,14 @@ async function prepareIllustration(q,key,job){
   }
   const descriptions=frameDescriptions(q,job.cell,0)
   const current=descriptions.pop()
-  const {action,features}=await sceneFor(key,job.text,descriptions,job.is_candidate?current:null)
+  const scene=await sceneFor(key,job.text,descriptions,job.is_candidate?current:null)
   let style=first.style_description
   if(first.art && !style){
     style=await describeStyle(key,first.art,mediaType(first.art))
     q('UPDATE cells SET style_description=? WHERE id=? AND art=?').run(style,first.id,first.art)
   }
-  const composition='一幅完整的彩色插画，一个场景铺满整张画布，镜头只呈现一个瞬间，四周没有分隔线。'
-  const prefix=style ? composition+'画面无文字。首格画风：'+style
-    : composition+'儿童绘本简笔画风格，细墨线勾形，主体和道具填满清晰的纯色色块，背景简洁浅色。动作略夸张，画面无文字。'
   const limit=imageModels[job.model]?.promptLimit || 1600
-  const original=Array.from(job.text)
-  // Long narration leaves room for the visible action and preserves the ending.
-  const brief=original.length>limit/2
-    ? original.slice(0,limit/4).join('')+'…'+original.slice(-Math.floor(limit/4)).join('')
-    : job.text
-  const parts=[prefix,'本格原文：'+brief]
-  if(action)parts.push('本格画面：'+Array.from(action).slice(0,Math.floor(limit/4)).join(''))
-  if(features)parts.push('连续特征：'+features)
-  const prompt=Array.from(parts.join('\n')).slice(0,limit).join('')
-  return prompt
+  return {prompt:illustrationPrompt({...scene,text:job.text,style,limit}),readings:scene.readings??null}
 }
 export function generation(db,clock,readCredential=unlock){
   const q=sql=>db.prepare(sql)
@@ -114,6 +112,12 @@ export function generation(db,clock,readCredential=unlock){
     db.exec('ALTER TABLE image_jobs ADD COLUMN review_started INTEGER')
   if(!q("SELECT name FROM pragma_table_info('image_jobs') WHERE name='is_candidate'").get())
     db.exec('ALTER TABLE image_jobs ADD COLUMN is_candidate INTEGER NOT NULL DEFAULT 0')
+  if(!q("SELECT name FROM pragma_table_info('image_jobs') WHERE name='fast'").get())
+    db.exec('ALTER TABLE image_jobs ADD COLUMN fast INTEGER NOT NULL DEFAULT 0')
+  if(!q("SELECT name FROM pragma_table_info('cells') WHERE name='art_job'").get())
+    db.exec('ALTER TABLE cells ADD COLUMN art_job INTEGER')
+  if(!q("SELECT name FROM pragma_table_info('scene_requests') WHERE name='style_description'").get())
+    db.exec('ALTER TABLE scene_requests ADD COLUMN style_description TEXT')
   if(!q("SELECT name FROM pragma_table_info('cells') WHERE name='version'").get())
     db.exec('ALTER TABLE cells ADD COLUMN version INTEGER NOT NULL DEFAULT 0')
   db.exec(`CREATE TABLE IF NOT EXISTS candidates(job INTEGER PRIMARY KEY REFERENCES image_jobs(id),cell INTEGER NOT NULL REFERENCES cells(id) ON DELETE CASCADE,
@@ -127,7 +131,7 @@ export function generation(db,clock,readCredential=unlock){
   q("UPDATE image_jobs SET status='unknown',error='提交中断，需核对供应商账单' WHERE status='sending'").run()
   // A queued legacy job has no provider task yet. Release its old reservation for an explicit retry.
   q("UPDATE image_jobs SET status='failed',error='原模型已升级，请重试本格' WHERE status='queued' AND model IN ('wan2.7-image','wan2.2-t2i-flash')").run()
-  function reserve(cell,uid){
+  function reserve(cell,uid,mini=false){
     if(!q("SELECT name FROM sqlite_master WHERE type='table' AND name='model_settings'").get())return
     const cfg=q('SELECT model,budget_cents,quota,credential IS NOT NULL AS configured FROM model_settings WHERE id=1').get()
     if(!cfg?.configured)return
@@ -136,9 +140,12 @@ export function generation(db,clock,readCredential=unlock){
     if(!cents)throw problem('模型价格未配置')
     const used=q("SELECT coalesce(sum(cents),0) AS total,count(CASE WHEN uid=? THEN 1 END) AS count FROM image_jobs WHERE month=? AND status!='failed'").get(uid,month)
     if(used.total+cents>cfg.budget_cents || used.count>=cfg.quota)throw problem('本月生成额度已用完')
-    return Number(q("INSERT INTO image_jobs(cell,uid,month,model,cents,status,next,created) VALUES(?,?,?,?,?,'queued',?,?)").run(cell,uid,month,cfg.model,cents,clock(),clock()).lastInsertRowid)
+    const fast=Number(mini && cfg.model==='qwen-image-2.1-turbo')
+    return Number(q("INSERT INTO image_jobs(cell,uid,month,model,cents,status,next,created,fast) VALUES(?,?,?,?,?,'queued',?,?,?)").run(cell,uid,month,cfg.model,cents,clock(),clock(),fast).lastInsertRowid)
   }
   for(const table of ['cells','scene_requests']){
+    if(!q("SELECT name FROM pragma_table_info(?) WHERE name='readings'").get(table))
+      db.exec('ALTER TABLE '+table+' ADD COLUMN readings TEXT')
     if(!q("SELECT name FROM pragma_table_info(?) WHERE name='scene_description'").get(table))
       db.exec('ALTER TABLE '+table+' ADD COLUMN scene_description TEXT')
   }
@@ -147,16 +154,70 @@ export function generation(db,clock,readCredential=unlock){
   if(!q("SELECT name FROM pragma_table_info('cells') WHERE name='style_description'").get())
     db.exec('ALTER TABLE cells ADD COLUMN style_description TEXT')
   db.exec('CREATE TRIGGER IF NOT EXISTS clear_changed_style AFTER UPDATE OF art ON cells BEGIN UPDATE cells SET style_description=NULL WHERE id=NEW.id; END')
-  let busy=false,closed=false
+  let closed=false,cachedCipher,cachedKey
+  const running=new Set(),listeners=new Map()
+  function credential(){
+    const cipher=q('SELECT credential FROM model_settings WHERE id=1').get()?.credential
+    if(!cipher)throw Error('未设置凭据')
+    if(cipher!==cachedCipher||!cachedKey){
+      cachedCipher=cipher
+      const pending=Promise.resolve(readCredential(cipher))
+      cachedKey=pending
+      pending.catch(()=>{if(cachedKey===pending)cachedKey=null})
+    }
+    return cachedKey
+  }
+  if(readCredential===unlock && process.platform==='win32' && q("SELECT 1 FROM sqlite_master WHERE name='model_settings'").get()
+    && q('SELECT credential FROM model_settings WHERE id=1').get()?.credential)credential().catch(()=>{})
+  function wake(){
+    setImmediate(()=>tick().catch(()=>console.error('生成队列暂不可用')))
+  }
+  function wait(id,res){
+    return new Promise(resolve=>{
+      if(!listeners.has(id))listeners.set(id,new Set())
+      const group=listeners.get(id)
+      function finish(){
+        clearTimeout(timeout)
+        res.off('close',finish)
+        group.delete(finish)
+        if(!group.size)listeners.delete(id)
+        resolve()
+      }
+      const timeout=setTimeout(finish,8000)
+      res.once('close',finish)
+      group.add(finish)
+    })
+  }
+  async function observe(job,key,bytes){
+    let appearance=null,error=null
+    try{
+      const prompt=q('SELECT prompt FROM scene_requests WHERE job=?').get(job.id)?.prompt
+      const design=prompt?.match(/\n连续特征：([\s\S]*?)(?:\n当前场景：|$)/)?.[1]||''
+      appearance=await describeImage(key,bytes,mediaType(bytes),job.text,design)
+    }catch(e){
+      error=e.status?'HTTP '+e.status:e.name==='SyntaxError'?'视觉返回格式异常':e.name==='TimeoutError'?'视觉调用超时':'视觉调用失败'
+    }
+    if(closed)return
+    q('UPDATE scene_requests SET scene_description=?,appearance_error=? WHERE job=?').run(appearance,error,job.id)
+    if(appearance)q('UPDATE cells SET scene_description=? WHERE id=? AND art_job=? AND scene_description IS NULL').run(appearance,job.cell,job.id)
+  }
+  async function recordStyle(job,key,bytes){
+    if(!q('SELECT 1 FROM cells WHERE id=? AND id=(SELECT min(id) FROM cells WHERE story=(SELECT story FROM cells WHERE id=?))').get(job.cell,job.cell))return
+    const style=await describeStyle(key,bytes,mediaType(bytes))
+    if(closed)return
+    q('UPDATE scene_requests SET style_description=? WHERE job=?').run(style,job.id)
+    q('UPDATE cells SET style_description=? WHERE id=? AND art_job=?').run(style,job.cell,job.id)
+  }
   async function tick(){
-    if(busy||closed)return
+    if(closed||running.size>=4)return
+    const exclude=running.size?' AND j.id NOT IN ('+[...running].map(()=>'?').join(',')+')':''
     const job=q(`SELECT j.*,coalesce(v.text,c.text) AS text FROM image_jobs j JOIN cells c ON c.id=j.cell LEFT JOIN candidates v ON v.job=j.id
-      WHERE (j.is_candidate=0 OR v.job IS NOT NULL) AND status IN ('queued','poll') AND next<=? ORDER BY next,j.id LIMIT 1`).get(clock())
+      WHERE (j.is_candidate=0 OR v.job IS NOT NULL) AND status IN ('queued','poll') AND next<=?${exclude} ORDER BY next,j.id LIMIT 1`).get(clock(),...running)
     if(!job)return
-    busy=true
+    running.add(job.id)
     let sending=false
     try{
-      const key=await readCredential(q('SELECT credential FROM model_settings WHERE id=1').get().credential)
+      const key=await credential()
       if(closed)return
       if(job.status==='queued'){
         const previous=q(`SELECT p.id,p.art IS NOT NULL AS ready FROM cells c JOIN cells p ON p.story=c.story AND p.id<c.id
@@ -165,11 +226,11 @@ export function generation(db,clock,readCredential=unlock){
           q('UPDATE image_jobs SET next=? WHERE id=?').run(clock()+3000,job.id)
           return
         }
-        const prompt=await prepareIllustration(q,key,job)
+        const {prompt,readings}=await prepareIllustration(q,key,job)
         if(closed)return
         if(!q("UPDATE image_jobs SET status='sending' WHERE id=? AND status='queued'").run(job.id).changes)return
         sending=true
-        q("INSERT INTO scene_requests(cell,job,prompt,reference_names,scene_description) VALUES(?,?,?,'[]',NULL)").run(job.cell,job.id,prompt)
+        q("INSERT INTO scene_requests(cell,job,prompt,reference_names,readings) VALUES(?,?,?,'[]',?)").run(job.cell,job.id,prompt,readings)
         const input={messages:[{role:'user',content:[{text:prompt}]}]}
         const parameters={size:'1024*1024',n:1,prompt_extend:false,watermark:false}
         let task
@@ -177,32 +238,36 @@ export function generation(db,clock,readCredential=unlock){
           const result=await call('/services/aigc/text2image/image-synthesis',key,{model:job.model,input:{prompt},parameters})
           task=result.task_id
         }else{
-          const result=await call('/services/aigc/multimodal-generation/generation',key,{model:job.model,input,parameters},true)
+          const drawing=call('/services/aigc/multimodal-generation/generation',key,{model:job.model,input,parameters},true)
+          const result=await drawing
           task=result.choices?.[0]?.message?.content?.find(part=>part.image)?.image
         }
         if(typeof task!=='string'||!task)throw Error('缺少生成结果')
         if(!closed)q("UPDATE image_jobs SET status='poll',task=?,next=? WHERE id=? AND status='sending'").run(task,clock(),job.id)
-        return
+        if(!job.fast||closed)return
+        job.status='poll'
+        job.task=task
+        sending=false
       }
       const hasImageUrl=job.task?.startsWith('https://')
       const out=hasImageUrl?{task_status:'SUCCEEDED',results:[{url:job.task}]}:await call('/tasks/'+encodeURIComponent(job.task),key)
       if(closed)return
       if(out.task_status==='SUCCEEDED'){
         const bytes=await download(out.results?.[0]?.url)
-        let appearance=null,appearanceError=null
-        try{appearance=await describeImage(key,bytes,mediaType(bytes),job.text)}
-        catch(error){
-          appearanceError=error.status?'HTTP '+error.status:error.name==='SyntaxError'?'视觉返回格式异常':error.name==='TimeoutError'?'视觉调用超时':'视觉调用失败'
-        }
+        if(closed)return
+        if(!job.fast)await observe(job,key,bytes)
         if(closed)return
         db.exec('BEGIN IMMEDIATE')
         try{
-          q("UPDATE scene_requests SET scene_description=?,appearance_error=? WHERE job=?").run(appearance,appearanceError,job.id)
           if(job.is_candidate)q('UPDATE candidates SET art=? WHERE job=?').run(bytes,job.id)
-          else q('UPDATE cells SET art=?,scene_description=(SELECT scene_description FROM scene_requests WHERE job=?) WHERE id=(SELECT cell FROM image_jobs WHERE id=?)').run(bytes,job.id,job.id)
+          else q('UPDATE cells SET art=?,art_job=?,(scene_description,readings)=(SELECT scene_description,readings FROM scene_requests WHERE job=?) WHERE id=(SELECT cell FROM image_jobs WHERE id=?)').run(bytes,job.id,job.id,job.id)
           q("UPDATE image_jobs SET status='done',error=NULL,task=CASE WHEN ? THEN NULL ELSE task END WHERE id=?").run(Number(hasImageUrl),job.id)
           db.exec('COMMIT')
         }catch(e){db.exec('ROLLBACK');throw e}
+        if(job.fast&&q('SELECT 1 FROM scene_requests WHERE job=?').get(job.id)){
+          observe(job,key,bytes).catch(()=>console.error('记录插画外观失败'))
+          recordStyle(job,key,bytes).catch(()=>console.error('记录首格画风失败'))
+        }
       }else if(['FAILED','CANCELED'].includes(out.task_status)){
         q("UPDATE image_jobs SET status='failed',error=? WHERE id=?").run(String(out.code||'出图失败').slice(0,80),job.id)
       }else if(out.task_status==='UNKNOWN')throw Error('供应商任务状态未知')
@@ -216,7 +281,13 @@ export function generation(db,clock,readCredential=unlock){
       const status=sending?(e.rejected?'failed':'unknown'):job.status==='queued'?'failed':clock()-(job.review_started??job.created)<900000?'poll':'unknown'
       const detail=e.continuity || (sending && e.rejected)?e.message:status==='unknown'?'结果待核对，请勿重复提交':'服务暂不可用'
       q('UPDATE image_jobs SET status=?,error=?,next=? WHERE id=?').run(status,detail,clock()+10000,job.id)
-    }finally{busy=false}
+    }finally{
+      running.delete(job.id)
+      if(!closed){
+        for(const finish of listeners.get(job.id)||[])finish()
+        if(job.fast)wake()
+      }
+    }
   }
-  return {reserve,tick,close(){closed=true}}
+  return {reserve,tick,wake,wait,close(){closed=true;cachedKey=null}}
 }

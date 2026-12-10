@@ -1,1 +1,1 @@
-{"disableScroll":true,"usingComponents": {"account": "/components/account/index"}}
+{"disableScroll":true,"usingComponents":{"account":"/components/account/index","phonetic":"/components/phonetic/index"}}

@@ -24,8 +24,8 @@ export async function request(path:string,data?:object):Promise<any>{
     },fail:()=>reject(Error('连接失败，请检查服务地址和网络'))
   }))
 }
-export function media(id:number,candidate=false):Promise<string>{
-  return downloadImage((candidate?'candidate-media/':'media/')+id)
+export function media(id:number,candidate=false,preview=false):Promise<string>{
+  return downloadImage((candidate?'candidate-media/':'media/')+id+(preview?'?preview=1':''))
 }
 export function coverImage(id:number):Promise<string>{
   return downloadImage('cover/'+id)

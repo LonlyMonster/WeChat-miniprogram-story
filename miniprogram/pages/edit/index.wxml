@@ -12,8 +12,8 @@
   </block>
   <view wx:elif="{{stage==='waiting'}}" class="muted">正在生成并审核新版…</view>
   <block wx:elif="{{stage==='compare'}}">
-    <view class="version"><view>原版</view><view class="frame"><image class="panel-image" src="{{originalPath}}" mode="widthFix"/></view><text>{{original}}</text></view>
-    <view class="version"><view>新版</view><view class="frame"><image class="panel-image" src="{{newPath}}" mode="widthFix"/></view><text>{{text}}</text></view>
+    <view class="version"><view>原版</view><view class="frame"><image class="panel-image" src="{{originalPath}}" mode="widthFix"/></view><phonetic units="{{originalUnits}}" text="{{original}}"/></view>
+    <view class="version"><view>新版</view><view class="frame"><image class="panel-image" webp="{{true}}" src="{{newPath}}" mode="widthFix"/></view><phonetic units="{{newUnits}}" text="{{text}}"/></view>
     <view class="row"><button data-action="discard" bindtap="decide" disabled="{{busy}}">保留原版</button><button class="primary" data-action="adopt" bindtap="decide" disabled="{{busy}}">采用新版</button></view>
   </block>
   <button wx:elif="{{stage==='loading'}}" bindtap="load">加载原版</button>
