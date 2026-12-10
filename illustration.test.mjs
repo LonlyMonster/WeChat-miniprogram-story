@@ -3,6 +3,46 @@ import assert from 'node:assert/strict'
 import {illustrationPrompt,historyProfiles,localIllustration} from './illustration.mjs'
 import {sceneFor,describeImage} from './scene.mjs'
 
+test('快速分镜允许无角色的空特征，但不接受缺失或类型错误的字段',async t=>{
+  let reply={action:'雨滴从夜空落下',features:'',background:'夜空和雨幕'}
+  t.mock.method(globalThis,'fetch',async()=>Response.json({choices:[{message:{content:JSON.stringify(reply)}}]}))
+  for(const history of [[],[{原文:'小兔回家了'}]]){
+    const scene=await sceneFor('test','夜空中下起了雨',history,null,{single:true})
+    assert.equal(scene.features,'')
+    assert.equal(scene.background,'夜空和雨幕')
+  }
+  for(const invalid of [undefined,null,{},42]){
+    reply={action:'雨滴落下',features:invalid,background:'夜空'}
+    await assert.rejects(sceneFor('test','夜空下雨',[],null,{single:true}),{continuity:true})
+  }
+  reply={action:'雨滴落下',features:'',background:''}
+  await assert.rejects(sceneFor('test','夜空下雨',[],null,{single:true}),{continuity:true})
+})
+
+test('穿着档案保留有原文出处的时间线，分镜和本地提示均按剧情换装承接',async t=>{
+  const frame=(text,clothing)=>({原文:text,画面描述:JSON.stringify({roles:[{name:'小满',identity:'男孩',clothing}]})})
+  const history=[frame('小满穿着红衣出门','红衣'),frame('他换上蓝衣，小兔没有换衣服','蓝衣'),frame('小满走到湖边','绿衣')]
+  const role=historyProfiles(history).roles[0]
+  assert.equal(role.clothing,'红衣')
+  assert.deepEqual(role.clothingHistory,[
+    {text:history[0].原文,observed:'红衣'},
+    {text:history[1].原文,observed:'蓝衣'},
+    {text:history[2].原文,observed:'绿衣'}
+  ])
+  let messages
+  t.mock.method(globalThis,'fetch',async(_,options)=>{
+    messages=JSON.parse(options.body).messages
+    return Response.json({choices:[{message:{content:JSON.stringify({action:'小满坐下',features:'蓝衣男孩',background:'湖边'})}}]})
+  })
+  await sceneFor('test','小满坐下',history,null,{single:true})
+  assert.deepEqual(JSON.parse(messages[1].content).历史档案.roles[0].clothingHistory,role.clothingHistory)
+  assert.match(messages[0].content,/clothing.*首次/)
+  assert.match(messages[0].content,/clothingHistory.*原文/)
+  const prompt=localIllustration({text:'小满坐下',history})
+  assert.match(prompt,/他换上蓝衣/)
+  assert.match(prompt,/首次穿着/)
+})
+
 test('限定主体同时进入分镜规则和绘图提示词，观察构图不允许添加旁观者',async t=>{
   let rule
   t.mock.method(globalThis,'fetch',async(_,opts)=>{

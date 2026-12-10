@@ -86,7 +86,7 @@ export async function sceneFor(key,text,history=[],original=null,options={}){
       const details=visibleDetails(result,text,history)
       const features=typeof result.features==='string'?retainHeadwear(text,result.features.trim(),profiles.roles):''
       if(options.single){
-        if(!features || !details.background)throw continuityError('生成分镜：角色或场景信息缺失，请重试')
+        if(typeof result.features!=='string' || !details.background)throw continuityError('生成分镜：角色或场景信息缺失，请重试')
         if(poseConflict(text,action))throw continuityError('生成分镜：站立姿势与原文冲突，请重试')
         return {action,features,...details,readings:validReadings(text,result.readings)}
       }

@@ -40,7 +40,7 @@ export const profileRule=[
   '动物补充毛发状态和颜色、花纹分布、耳尾足及物种特征。物品补充表面材质、质感、状态、花纹数量颜色位置、原有部件数量方向、另加的四肢五官的连接位置及造型。'
 ].join('\n')
 export const placeRule='给每个地点沿用唯一明确的名称，记录室内外、墙地天空颜色、最多两个固定地标的结构数量颜色材质、相对主体的方向距离及地标之间的位置。门窗另记位置、外观、开向和开关，记录天气时间、遗留物及位置。按原文判断实到地点：离开、进入、走到、跑到新地点时更换背景，去掉旧地标；准备前往仍在原处，途中画途中，同场移动只调整视角和距离。回到、再次来到时按地点、角色、事件匹配历史场景，恢复相应地标和仍有效的门窗及物品状态。'
-export const continuityRule='按原文及别名、代词匹配角色。当前原文明确变化优先，其次是仍有效的故事设定、最早已确认的固定特征和后续补充。后图偏差或遮挡不可覆盖性别、物种、体型、结构、相对大小及穿着。仅按原文明示换装、改变物品归属，颜色紧跟所属对象。首次出场的角色按原文自然补足可画的造型，回归时继承原档案。'
+export const continuityRule='按原文及别名、代词匹配角色。当前原文明确变化优先，其次是仍有效的故事设定、最早已确认的固定特征和后续补充。档案 clothing 仅为首次穿着；clothingHistory 按时间记录原文 text 与成图观察 observed。从首次穿着开始逐条承接历史原文明示且已发生的换装，后续原文不必重复换装；按原文解析代词及换装者，否定、意愿、准备不能当作完成，其他角色换装不影响本角色。observed 仅作图片证据，无原文依据的后图偏差或遮挡不可覆盖性别、物种、体型、结构、相对大小及穿着。仅按原文明示换装、改变物品归属，颜色紧跟所属对象。首次出场的角色按原文自然补足可画的造型，回归时继承原档案。'
 const moments=[
   [/击掌/,'两个角色各伸出一只独立的手，张开的掌心相贴，接触处无空隙。'],
   [/握手|牵手|牵着.*手/,'两人的手实际握在一起。'],
@@ -108,7 +108,7 @@ export function momentRule(text){
 // Fold only adopted frames. Legacy free-text descriptions still travel with history.
 export function historyProfiles(history){
   const roles=new Map(),places=new Map()
-  for(const {画面描述:description} of history){
+  for(const {画面描述:description,原文:text=''} of history){
     if(!description)continue
     const [raw,state='']=description.split('\n情节状态：')
     let profile
@@ -116,7 +116,8 @@ export function historyProfiles(history){
     if(Array.isArray(profile?.roles))for(const role of profile.roles){
       if(typeof role?.name!=='string'||!role.name)continue
       const first=roles.get(role.name)
-      roles.set(role.name,{name:role.name,identity:first?.identity||role.identity,clothing:first?.clothing||role.clothing})
+      const clothingHistory=[...(first?.clothingHistory||[]),{text,observed:role.clothing||''}]
+      roles.set(role.name,{name:role.name,identity:first?.identity||role.identity,clothing:first?.clothing||role.clothing,clothingHistory})
     }
     const place=profile?.place
     if(typeof place?.name==='string'&&place.name){
@@ -199,7 +200,9 @@ export function localIllustration({text,history,original,style,limit=1600}){
   const roles=selected.length?selected:profiles.roles.slice(-3)
   const field=x=>typeof x==='string'?x:JSON.stringify(x||'')
   const size=Math.max(60,Math.floor(550/Math.max(1,roles.length)))
-  const features=roles.map(r=>r.name+'：'+clip(field(r.identity),size)+clip(field(r.clothing),Math.floor(size/2))).join('；')
+  const features=roles.map(r=>r.name+'：'+clip(field(r.identity),size)+
+    '；首次穿着：'+field(r.clothing)+'；后续原文按顺序承接已发生的换装（忽略无依据的成图偏差）：'+
+    r.clothingHistory.map(entry=>entry.text).filter(Boolean).join(' → ')).join('；')
   const legacy=(original||last)?.画面描述?.split('\n情节状态：')[0]
   const detail=features||(!profiles.places.length&&legacy?clip(legacy,240):'')
   const instructions=[
@@ -208,7 +211,7 @@ export function localIllustration({text,history,original,style,limit=1600}){
     moving?'实到新地点更换背景，回到旧地点恢复原地标和门窗状态。':last&&!companion?poseRule:'',
     hasGaze(text)&&!pair?stagingRule:'',
     cast?'物品本体拟人化，物品自身就是角色。':/公主|王子|国王|皇后|先生|女士|小姐|爷爷|奶奶|婆婆|哥哥|姐姐|弟弟|妹妹|爸爸|妈妈|老师|叔叔|阿姨|伯伯/.test(context)?namingRule:'',
-    detail?'沿用最早确认的角色体型、相对大小、服装与头饰。':''
+    detail?'沿用最早确认的角色体型、相对大小与头饰，穿着承接历史原文明示且已发生的换装。':''
   ].filter(Boolean).join('\n')
   return illustrationPrompt({text,limit,style,cast:setting+cast,focus,action:instructions,background,
     features:retainHeadwear(text,detail,roles),...gazeDetails(text,history,{background})})
